@@ -51,20 +51,4 @@ L'éditeur à la souris utilise les composants natifs de Streamlit 1.67 ou plus 
 
 Le CSV utilise le séparateur point-virgule et l'encodage UTF-8 avec signature pour faciliter son ouverture dans Excel. Il contient les colonnes **Type**, **Libellé**, **Quantité**, **Résultat** et **Pourcentage**. Les catégories inconnues n'ont pas de résultat ; le CSV ne conserve pas les statuts ni les avertissements. Si aucun produit n'est présent, il ne contient que ses en-têtes. Le JSON conserve les données détaillées et ajoute à chaque produit `calculation` : `null` si aucun calcul n'est disponible, sinon un objet contenant `brut`, `ratios_categories` et `pourcentages_categories` dans l'ordre des catégories. Dans le JSON, les nombres ne conservent pas forcément les zéros finaux de l'affichage.
 
-## Tests locaux
 
-```powershell
-.\.venv\Scripts\python.exe -m unittest discover -s tests -v
-```
-
-Ces tests utilisent des données fictives et des réponses API simulées : ils ne mesurent pas la qualité de reconnaissance visuelle.
-
-## Limites connues
-
-- Une photo réelle à deux tableaux a été essayée pendant le développement. Un essai a lu « POULE » au lieu de « POULPE » ; les résultats peuvent varier d'un appel à l'autre. Une vérification humaine est nécessaire.
-- Le contrôle local écarte les groupes dont le libellé de début reconnu ne contient pas `TOTAL` suivi d'un texte, et ajoute un avertissement. Si le modèle lit mal `TOTAL`, un groupe valable peut être écarté. Seul son libellé est conservé dans l'avertissement ; il faut alors le reconstituer manuellement.
-- L'unité est enregistrée au niveau du groupe, pas de chaque ligne. Les unités distinctes des catégories ne sont donc pas représentées individuellement dans le contrat actuel.
-- Les avertissements initiaux sont conservés jusqu'à ce que l'utilisateur les marque comme résolus. Une valeur encore illisible est signalée lors de la validation.
-- La reconnaissance de groupes incomplets, d'un nouveau TOTAL avant une PERTE et les performances sur 3 à 5 photos représentatives restent à vérifier sur un corpus réel. Aucun taux de précision n'est garanti.
-- Les téléchargements ont été vérifiés automatiquement en mémoire ; leur enregistrement et leur relecture dans le navigateur restent à confirmer par un essai utilisateur. La lecture d'un scan PDF réel reste à évaluer.
-- Les calculs ne tiennent pas compte des unités, selon la règle demandée. Les résultats dépendent des données corrigées par l'utilisateur.
