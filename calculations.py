@@ -1,5 +1,3 @@
-"""Calculs d'un groupe après vérification des quantités par l'utilisateur."""
-
 from decimal import Decimal, InvalidOperation, localcontext
 
 
@@ -27,7 +25,7 @@ def _quantity_value(row, name):
 
 
 def calculate_product(product):
-    """Calcule le brut et les ratios des catégories d'un produit corrigé.
+    """Calcule le net et les ratios des catégories d'un produit corrigé.
 
     Les ratios suivent l'ordre des catégories ; None indique une quantité
     inconnue. Les valeurs restent des Decimal pour ne pas arrondir avant
@@ -43,7 +41,7 @@ def calculate_product(product):
         context.prec = 40
         gross = total - loss
         if gross <= 0:
-            raise CalculationError("Le BRUT doit être supérieur à zéro ; vérifiez TOTAL et PERTE.")
+            raise CalculationError("Le NET doit être supérieur à zéro ; vérifiez TOTAL et PERTE.")
         ratios = []
         for category in product["categories"]:
             quantity = _quantity_value(category, "de catégorie")

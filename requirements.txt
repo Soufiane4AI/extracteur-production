@@ -1,6 +1,8 @@
-streamlit
+streamlit>=1.67,<2
 openai
 pandas
 pillow
 python-dotenv
 pypdfium2
+opencv-python-headless>=4.10,<6
+numpy>=2

@@ -1,7 +1,6 @@
-"""Importation et aperçu d'une fiche de production."""
-
 from io import BytesIO, StringIO
 from copy import deepcopy
+from decimal import Decimal
 import csv
 import hashlib
 import json
@@ -18,6 +17,8 @@ import streamlit as st
 
 from vision import ExtractionError, extract_products, validate_extraction
 from calculations import calculate_product
+from preprocessing import PREPARATION_VERSION, suggest_corners, rectify, suggest_local_masks, mask_local_columns
+from image_editor import edit_corners, edit_masks
 
 
 MAX_FILE_BYTES = 20 * 1024 * 1024
@@ -45,17 +46,22 @@ def empty_row():
 
 
 def make_draft(data):
-    return {"products": [make_product(product) for product in data["products"]],
-            "warnings": deepcopy(data["warnings"])}
+    products, hidden = [], []
+    for product in data["products"]:
+        def is_dash(row):
+            if row is None:
+                return False
+            quantity = row["quantity"]
+            return quantity["value"] is None and (quantity["raw"] or "").strip() in {"-", "–", "—", "−"}
+        (hidden if is_dash(product["total"]) and is_dash(product["loss"]) else products).append(make_product(product))
+    return {"products": products, "hidden_products": hidden, "warnings": deepcopy(data["warnings"])}
 
 
 def parse_quantity(raw):
-    """Convertit uniquement une écriture numérique simple et non ambiguë."""
+    """Convertit un nombre simple dont le point ou la virgule est décimal."""
     text = raw.strip()
     if not re.fullmatch(r"[+-]?\d+(?:[.,]\d+)?", text):
         raise ValueError("Saisissez un nombre simple avec une virgule ou un point décimal.")
-    if re.fullmatch(r"[+-]?[1-9]\d*[.,]\d{3}", text):
-        raise ValueError("Séparateur ambigu : précisez la valeur sans séparateur de milliers.")
     if "." not in text and "," not in text:
         return int(text)
     number = float(text.replace(",", "."))
@@ -78,6 +84,13 @@ def row_result(row):
             raise ValueError(f"Ligne {row['label'] or 'sans libellé'} : {exc}") from exc
         quantity = {"raw": row["raw"], "value": value, "status": "readable"}
     return {"label": row["label"], "quantity": quantity}
+
+
+def total_percentages(ratios):
+    """Additionne les pourcentages affichés, en signalant les valeurs manquantes."""
+    values = [Decimal(f"{ratio:.3f}") * 100 for ratio in ratios if ratio is not None]
+    complete = len(values) == len(ratios)
+    return (sum(values, Decimal(0)) if values or complete else None), complete
 
 
 def draft_result(draft):
@@ -110,7 +123,11 @@ def draft_result(draft):
         if not all(isinstance(value, int) or math.isfinite(value)
                    for value in [gross_value, *[ratio for ratio in ratios if ratio is not None]]):
             raise ValueError("Le résultat du calcul est trop grand pour être exporté.")
-        result["calculation"] = {"brut": gross_value, "ratios_categories": ratios}
+        percent_total, complete = total_percentages(calculation["category_ratios"])
+        result["calculation"] = {"brut": gross_value, "ratios_categories": ratios,
+                                 "pourcentages_categories": [round(ratio * 100, 2) if ratio is not None else None for ratio in ratios],
+                                 "total_pourcentages": float(percent_total) if percent_total is not None else None,
+                                 "total_pourcentages_complet": complete}
     return data
 
 
@@ -118,18 +135,22 @@ def make_csv(data):
     """Crée un tableau CSV à partir des groupes validés, dans leur ordre."""
     output = StringIO(newline="")
     writer = csv.writer(output, delimiter=";", lineterminator="\r\n")
-    writer.writerow(["Type", "Libellé", "Quantité", "Résultat"])
+    writer.writerow(["Type", "Libellé", "Quantité", "Résultat", "Pourcentage"])
     for product in data["products"]:
         calculation = product["calculation"]
         ratios = calculation["ratios_categories"] if calculation is not None else [None] * len(product["categories"])
-        writer.writerow(["TOTAL", product["total"]["label"], product["total"]["quantity"]["raw"], ""])
+        writer.writerow(["TOTAL", product["total"]["label"], product["total"]["quantity"]["raw"], "", ""])
         for row, ratio in zip(product["categories"], ratios):
             writer.writerow(["CATÉGORIE", row["label"], row["quantity"]["raw"],
-                             f"{ratio:.3f}".replace(".", ",") if ratio is not None else ""])
+                             f"{ratio:.3f}".replace(".", ",") if ratio is not None else "",
+                             f"{ratio * 100:.2f}".replace(".", ",") if ratio is not None else ""])
         if product["loss"] is not None:
-            writer.writerow(["PERTE", product["loss"]["label"], product["loss"]["quantity"]["raw"], ""])
+            writer.writerow(["PERTE", product["loss"]["label"], product["loss"]["quantity"]["raw"], "", ""])
         if calculation is not None:
-            writer.writerow(["BRUT", "BRUT", str(calculation["brut"]).replace(".", ","), ""])
+            writer.writerow(["NET", "NET", str(calculation["brut"]).replace(".", ","), "", ""])
+            total = calculation["total_pourcentages"]
+            label = "TOTAL POURCENTAGES" if calculation["total_pourcentages_complet"] else "TOTAL POURCENTAGES (partiel)"
+            writer.writerow(["TOTAL POURCENTAGES", label, "", "", f"{total:.2f}".replace(".", ",") if total is not None else ""])
     return output.getvalue().encode("utf-8-sig")
 
 
@@ -199,6 +220,54 @@ def prepare_image(image_bytes: bytes, filename: str):
         raise ValueError("Impossible de lire cette photo : le fichier est invalide, corrompu ou trop grand.") from exc
 
     return preview, prepared_bytes, FORMATS[image_format][0]
+
+
+def preparation_controls(image, source_hash):
+    """Cadrage puis masquage sur la même image ; aucune extraction à ce stade."""
+    state = st.session_state.get("preparation_work", {})
+    if state.get("source") != source_hash:
+        with st.spinner("Repérage des contours et des grilles..."):
+            state = {"source": source_hash, "corners": suggest_corners(image)}
+        st.session_state["preparation_work"] = state
+    corners = None
+    crop_to_corners = False
+    if st.checkbox("Cadrer et redresser la perspective", value=True, key=f"perspective_{source_hash}"):
+        suggested = state["corners"]
+        if suggested is None:
+            st.info("Aucun contour fiable détecté. Ajustez les quatre coins ci-dessous, ou désactivez le redressement.")
+        with st.expander("Vérifier ou ajuster les quatre coins"):
+            base = suggested or [(0, 0), (100, 0), (100, 100), (0, 100)]
+            corners = edit_corners(image, base, key=f"corner_canvas_{source_hash}")
+        crop_to_corners = not st.checkbox("Conserver aussi l'extérieur du cadre orange", value=False, key=f"keep_outside_{source_hash}")
+        if crop_to_corners:
+            st.caption("Seul l'intérieur du cadre orange sera préparé et extrait. Incluez l'en-tête et toutes les lignes du tableau souhaité.")
+        else:
+            st.caption("Toute la photo est conservée : ses bords peuvent rester inclinés autour des tableaux redressés.")
+        rectified = rectify(image, corners, crop_to_corners=crop_to_corners)
+    else:
+        rectified = image.copy()
+    st.caption(f"Image utilisée pour le masquage : {rectified.width} × {rectified.height} pixels")
+    geometry_hash = hashlib.sha256(json.dumps([PREPARATION_VERSION, source_hash, corners, crop_to_corners]).encode("utf-8")).hexdigest()
+    if state.get("geometry") != geometry_hash:
+        with st.spinner("Repérage des colonnes candidates..."):
+            state["geometry"] = geometry_hash
+            state["masks"] = suggest_local_masks(rectified)
+    masks = []
+    if st.checkbox("Masquer les colonnes LOCAL", value=True, key=f"mask_enabled_{source_hash}"):
+        st.caption("Les zones LOCAL sont proposées uniquement sur l'image cadrée ci-dessous. Ajustez les zones rouges à la souris pour couvrir LOCAL et jamais QUANTITÉ.")
+        masks = edit_masks(rectified, state["masks"], key=f"mask_canvas_{geometry_hash}")
+        if not masks:
+            raise ValueError("Aucune zone LOCAL sélectionnée. Tracez une zone sur l'image ou désactivez le masquage.")
+    prepared = mask_local_columns(rectified, masks)
+    st.image(prepared, caption="Image finale envoyée à l'extracteur — zone cadrée et masquée" if crop_to_corners
+             else "Image finale envoyée à l'extracteur — photo complète préparée")
+    output = BytesIO()
+    prepared.save(output, format="PNG")
+    prepared_bytes = output.getvalue()
+    identity = hashlib.sha256(json.dumps([PREPARATION_VERSION, source_hash, corners, crop_to_corners, masks], sort_keys=True).encode("utf-8")).hexdigest()
+    checked = st.checkbox("J'ai vérifié l'image préparée : toutes les quantités sont visibles", key=f"checked_{identity}")
+    st.caption("Modifier ces réglages efface les résultats et les corrections de l'extraction précédente. La préparation ne lit ni ne réécrit les chiffres.")
+    return prepared_bytes, identity, checked
 
 
 st.set_page_config(page_title="Extracteur de production", page_icon="📋", layout="wide")
@@ -274,13 +343,24 @@ if uploaded_file is not None:
         st.caption(f"{uploaded_file.name} · {width} × {height} pixels · {len(image_bytes) / (1024 * 1024):.2f} Mo")
         if min(width, height) < 600:
             st.warning("La résolution est faible : les petits chiffres peuvent être difficiles à lire.")
+        with st.expander("Préparer la photo : redressement et colonnes LOCAL"):
+            if st.checkbox("Activer la préparation avant extraction", key=f"prepare_{image_hash}"):
+                try:
+                    prepared_bytes, image_hash, checked = preparation_controls(preview, image_hash)
+                except ValueError as exc:
+                    valid_image = False
+                    image_hash = None
+                    st.error(str(exc))
+                else:
+                    mime_type = "image/png"
+                    valid_image = checked
 
 if st.session_state.get("uploaded_image_hash") != image_hash:
     for key in ("extraction", "draft", "validated_data"):
         st.session_state.pop(key, None)
     st.session_state["uploaded_image_hash"] = image_hash
 
-if st.button("Extraire les données", disabled=not valid_image, type="primary"):
+if st.button("Extraire les données", disabled=not valid_image, type="primary") and valid_image:
     for key in ("extraction", "draft", "validated_data"):
         st.session_state.pop(key, None)
     try:
@@ -299,6 +379,13 @@ if "extraction" in st.session_state:
     st.subheader("Vérification et correction")
     st.write(f"{len(products)} groupe(s) à vérifier")
     st.caption("Pour chaque produit, vérifiez le nom et les lignes. Cliquez dans une cellule pour la corriger.")
+    if draft["hidden_products"]:
+        st.info(f"{len(draft['hidden_products'])} groupe(s) masqué(s) : les quantités TOTAL et PERTE portent toutes les deux un tiret. Vous pouvez les restaurer pour vérification.")
+        if st.button("Restaurer les groupes masqués"):
+            products.extend(draft["hidden_products"])
+            draft["hidden_products"] = []
+            st.session_state.pop("validated_data", None)
+            st.rerun()
     for warning_index, warning in enumerate(draft["warnings"]):
         st.warning(warning)
         if st.button("Marquer cet avertissement général comme résolu", key=f"resolve_global_{warning_index}"):
@@ -393,16 +480,21 @@ if "extraction" in st.session_state:
             if "calculation" in product:
                 calculation = product["calculation"]
                 result_rows = [{"Type": "TOTAL", "Libellé": product["total"]["label"],
-                                "Quantité": product["total"]["raw"] or "—", "Résultat": "—"}]
+                                "Quantité": product["total"]["raw"] or "—", "Résultat": "—", "Pourcentage": "—"}]
                 for category, ratio in zip(product["categories"], calculation["category_ratios"]):
                     result_rows.append({"Type": "CATÉGORIE", "Libellé": category["label"],
                                         "Quantité": category["raw"] or "—",
-                                        "Résultat": f"{ratio:.3f}".replace(".", ",") if ratio is not None else "À vérifier"})
+                                        "Résultat": f"{ratio:.3f}".replace(".", ",") if ratio is not None else "À vérifier",
+                                        "Pourcentage": f"{float(f'{ratio:.3f}') * 100:.2f}".replace(".", ",") + " %" if ratio is not None else "À vérifier"})
                 if product["loss"] is not None:
                     result_rows.append({"Type": "PERTE", "Libellé": product["loss"]["label"],
-                                        "Quantité": product["loss"]["raw"] or "—", "Résultat": "—"})
-                result_rows.append({"Type": "BRUT", "Libellé": "BRUT",
-                                    "Quantité": str(calculation["gross"]).replace(".", ","), "Résultat": "—"})
+                                        "Quantité": product["loss"]["raw"] or "—", "Résultat": "—", "Pourcentage": "—"})
+                result_rows.append({"Type": "NET", "Libellé": "NET",
+                                    "Quantité": str(calculation["gross"]).replace(".", ","), "Résultat": "—", "Pourcentage": "—"})
+                percent_total, complete = total_percentages(calculation["category_ratios"])
+                label = "TOTAL POURCENTAGES" if complete else "TOTAL POURCENTAGES (partiel)"
+                result_rows.append({"Type": "TOTAL POURCENTAGES", "Libellé": label, "Quantité": "—", "Résultat": "—",
+                                    "Pourcentage": f"{percent_total:.2f}".replace(".", ",") + " %" if percent_total is not None else "À vérifier"})
                 st.caption("Résultat du calcul · les valeurs inconnues restent à vérifier")
                 st.dataframe(pd.DataFrame(result_rows), hide_index=True, width="stretch")
                 st.caption("Validez les corrections pour inclure ce calcul dans les fichiers téléchargés.")

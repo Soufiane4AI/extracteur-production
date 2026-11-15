@@ -1,5 +1,3 @@
-"""Consignes et contrat de données pour l'extraction des fiches."""
-
 import base64
 import json
 import math
@@ -13,7 +11,7 @@ from openai import (OpenAI, APIConnectionError, APITimeoutError, APIStatusError,
 
 
 EXTRACTION_PROMPT = """Tu lis une photo contenant un ou plusieurs tableaux de production.
-Les libellés peuvent être imprimés ou manuscrits et les quantités manuscrites.
+Les libellés imprimés et les quantités manuscrites.
 
 Extrais uniquement les groupes qui commencent par TOTAL [produit] et se
 terminent normalement par PERTE ou PERTES [même produit], y compris les
@@ -46,6 +44,9 @@ avec value=null ; conserve raw seulement si sa transcription est certaine et
 ajoute un avertissement. Pour une valeur readable, conserve exactement sa
 transcription dans raw et sa conversion numérique non ambiguë dans value.
 Un zéro réellement écrit vaut 0. En cas de séparateur ambigu, ne devine pas.
+Pour un tiret isolé dans une cellule QUANTITÉ, conserve exactement le tiret
+dans raw, avec value=null et status=unreadable ; ce n'est pas un zéro. Ne
+confonds pas un tiret isolé avec le signe d'un nombre négatif.
 Ne fais aucun calcul ni correction par rapport à une somme attendue. N'affirme
 pas qu'un libellé est manuscrit ou imprimé si cela n'est pas clairement visible.
 Réponds exclusivement selon le schéma JSON demandé."""
